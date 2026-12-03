@@ -97,6 +97,7 @@ const TITLEBAR_COLOR = "#01000000"; // #00000000 does not work correctly on Linu
 const TITLEBAR_LIGHT_SYMBOL_COLOR = "#1f2937";
 const TITLEBAR_DARK_SYMBOL_COLOR = "#f8fafc";
 const MAIN_WINDOW_BOUNDS_PERSIST_DEBOUNCE_MS = 500;
+export const ADDITIONAL_WINDOW_CASCADE_PX = 28;
 const DEVELOPMENT_LOAD_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000] as const;
 const RENDERER_RECOVERY_RELOAD_DELAY_MS = 500;
 const RENDERER_RECOVERY_MAX_ATTEMPTS = 3;
@@ -133,6 +134,8 @@ export class DesktopWindow extends Context.Service<
   DesktopWindow,
   {
     readonly createMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
+    /** Opens another main window, or the first one when none is open. */
+    readonly openNewWindow: Effect.Effect<void, DesktopWindowError>;
     readonly ensureMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
     readonly revealOrCreateMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
     readonly activate: Effect.Effect<void, DesktopWindowError>;
@@ -268,6 +271,44 @@ export function resolveInitialMainWindowBounds(
     return persistedBounds;
   }
   return DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE;
+}
+
+function cascadeAdditionalWindowBounds(
+  anchorBounds: Electron.Rectangle,
+  displays: readonly DisplayBounds[],
+): DesktopAppSettings.DesktopWindowBounds | typeof DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE {
+  const cascaded = DesktopAppSettings.normalizeMainWindowBounds({
+    x: Math.round(anchorBounds.x + ADDITIONAL_WINDOW_CASCADE_PX),
+    y: Math.round(anchorBounds.y + ADDITIONAL_WINDOW_CASCADE_PX),
+    width: Math.round(anchorBounds.width),
+    height: Math.round(anchorBounds.height),
+  });
+  if (cascaded === null) return DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE;
+  if (
+    displays.length === 0 ||
+    displays.some((display) => windowFitsWithinDisplay(cascaded, display))
+  ) {
+    return cascaded;
+  }
+  const anchor = DesktopAppSettings.normalizeMainWindowBounds({
+    x: Math.round(anchorBounds.x),
+    y: Math.round(anchorBounds.y),
+    width: Math.round(anchorBounds.width),
+    height: Math.round(anchorBounds.height),
+  });
+  const display =
+    (anchor === null
+      ? undefined
+      : displays.find((candidate) => windowFitsWithinDisplay(anchor, candidate))) ?? displays[0];
+  if (display === undefined) return cascaded;
+  return (
+    DesktopAppSettings.normalizeMainWindowBounds({
+      x: display.x + ADDITIONAL_WINDOW_CASCADE_PX,
+      y: display.y + ADDITIONAL_WINDOW_CASCADE_PX,
+      width: cascaded.width,
+      height: cascaded.height,
+    }) ?? cascaded
+  );
 }
 
 function buildConnectingSplashDataUrl(
@@ -422,7 +463,39 @@ export const make = Effect.gen(function* () {
     Effect.suspend(() => pendingMainReveals.get(window) ?? electronWindow.reveal(window)),
   );
   let flushMainWindowBounds: Effect.Effect<void> = Effect.void;
-  let remoteRequestHeaderOwner: Electron.BrowserWindow | null = null;
+  const mainWindowHeaderPolicies = new WeakMap<
+    Electron.Session,
+    { readonly ids: Set<number>; readonly detach: () => void }
+  >();
+  const retainMainWindowHeaders = (window: Electron.BrowserWindow) => {
+    const session = window.webContents.session;
+    const webContentsId = window.webContents.id;
+    let policy = mainWindowHeaderPolicies.get(session);
+    if (policy === undefined) {
+      const ids = new Set<number>();
+      const detach = installMainWindowRemoteRequestHeaderPolicy(session, {
+        desktopOrigin: getDesktopOrigin(environment.isDevelopment),
+        mainWebContentsIds: ids,
+        clerkFrontendApiHostname: DesktopClerk.desktopClerkFrontendApiHostname,
+        devServerOrigin: Option.getOrUndefined(
+          Option.map(environment.devServerUrl, (url) => url.origin),
+        ),
+        isDevelopment: environment.isDevelopment,
+      });
+      policy = { ids, detach };
+      mainWindowHeaderPolicies.set(session, policy);
+    }
+    policy.ids.add(webContentsId);
+    return () => {
+      const current = mainWindowHeaderPolicies.get(session);
+      if (current === undefined) return;
+      current.ids.delete(webContentsId);
+      if (current.ids.size === 0) {
+        current.detach();
+        mainWindowHeaderPolicies.delete(session);
+      }
+    };
+  };
 
   const dismissConnectingSplash = Effect.gen(function* () {
     const splash = yield* Ref.getAndSet(splashWindowRef, Option.none());
@@ -456,10 +529,10 @@ export const make = Effect.gen(function* () {
     yield* previewManager.reapplyZoom();
   });
 
-  const createWindow = Effect.fn("desktop.window.createWindow")(function* (): Effect.fn.Return<
-    Option.Option<Electron.BrowserWindow>,
-    DesktopWindowError
-  > {
+  const createWindow = Effect.fn("desktop.window.createWindow")(function* (options: {
+    readonly persistBounds: boolean;
+    readonly anchor: Option.Option<Electron.BrowserWindow>;
+  }): Effect.fn.Return<Option.Option<Electron.BrowserWindow>, DesktopWindowError> {
     if (yield* Ref.get(desktopState.quitting)) return Option.none();
     yield* previewManager.getBrowserSession();
     const applicationUrl = getDesktopUrl(environment.isDevelopment);
@@ -484,9 +557,27 @@ export const make = Effect.gen(function* () {
         : yield* logWindowWarning("failed to read connected displays; using defaults", {
             cause: displayBoundsResult.cause,
           }).pipe(Effect.as<readonly Electron.Rectangle[]>([]));
-    const initialBounds = resolveInitialMainWindowBounds(persistedBounds, displayBounds);
-    const restoredPersistedBounds = persistedBounds !== null && initialBounds === persistedBounds;
-    if (persistedBounds !== null && initialBounds === DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE) {
+    const anchorBounds = Option.match(options.anchor, {
+      onNone: () => null,
+      onSome: (anchor) => {
+        try {
+          return anchor.isDestroyed() ? null : anchor.getBounds();
+        } catch {
+          return null;
+        }
+      },
+    });
+    const initialBounds =
+      !options.persistBounds && anchorBounds !== null
+        ? cascadeAdditionalWindowBounds(anchorBounds, displayBounds)
+        : resolveInitialMainWindowBounds(persistedBounds, displayBounds);
+    const restoredPersistedBounds =
+      options.persistBounds && persistedBounds !== null && initialBounds === persistedBounds;
+    if (
+      options.persistBounds &&
+      persistedBounds !== null &&
+      initialBounds === DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE
+    ) {
       yield* logWindowWarning("saved main window bounds could not be restored; using defaults");
     }
     if (yield* Ref.get(desktopState.quitting)) return Option.none();
@@ -526,7 +617,8 @@ export const make = Effect.gen(function* () {
     }
     let boundsPersistFiber: Fiber.Fiber<void, never> | undefined;
     let pendingBoundsPersistFiber: Fiber.Fiber<void, never> | undefined;
-    let boundsPersistenceEnabled = persistedBounds === null || restoredPersistedBounds;
+    let boundsPersistenceEnabled =
+      options.persistBounds && (persistedBounds === null || restoredPersistedBounds);
     let lastPersistableState: {
       readonly bounds: DesktopAppSettings.DesktopWindowBounds;
       readonly isMaximized: boolean;
@@ -627,7 +719,9 @@ export const make = Effect.gen(function* () {
         fiber === undefined ? Effect.void : Fiber.join(fiber).pipe(Effect.asVoid),
       ),
     );
-    flushMainWindowBounds = flushBoundsPersist;
+    if (options.persistBounds) {
+      flushMainWindowBounds = flushBoundsPersist;
+    }
 
     yield* previewManager.setMainWindow(window);
     if (yield* Ref.get(desktopState.quitting)) {
@@ -891,13 +985,15 @@ export const make = Effect.gen(function* () {
       event.preventDefault();
       window.setTitle(environment.displayName);
     });
-    window.on("resize", scheduleBoundsPersist);
-    window.on("move", scheduleBoundsPersist);
-    window.on("maximize", scheduleBoundsPersist);
-    window.on("unmaximize", scheduleBoundsPersist);
-    window.on("close", () => {
-      runFork(flushBoundsPersist);
-    });
+    if (options.persistBounds) {
+      window.on("resize", scheduleBoundsPersist);
+      window.on("move", scheduleBoundsPersist);
+      window.on("maximize", scheduleBoundsPersist);
+      window.on("unmaximize", scheduleBoundsPersist);
+      window.on("close", () => {
+        runFork(flushBoundsPersist);
+      });
+    }
 
     if (environment.platform === "darwin") {
       // Mouse drivers can deliver Back/Forward as macOS swipe gestures instead of buttons.
@@ -1062,7 +1158,7 @@ export const make = Effect.gen(function* () {
       firstRevealComplete = true;
       pendingMainReveals.delete(window);
       window.webContents.setBackgroundThrottling(true);
-      if (persistedSettings.mainWindowMaximized) window.maximize();
+      if (options.persistBounds && persistedSettings.mainWindowMaximized) window.maximize();
       yield* electronWindow.reveal(window);
       yield* dismissConnectingSplash;
     });
@@ -1072,21 +1168,9 @@ export const make = Effect.gen(function* () {
       void runPromise(revealWhenReady);
     });
 
-    // Desktop IPC only answers the main window, so register it before its renderer can call in.
+    // Desktop IPC only answers registered main windows, so register this one before its renderer can call in.
     yield* electronWindow.setMain(window);
-    remoteRequestHeaderOwner = window;
-    const detachRemoteRequestHeaders = installMainWindowRemoteRequestHeaderPolicy(
-      window.webContents.session,
-      {
-        desktopOrigin: getDesktopOrigin(environment.isDevelopment),
-        mainWebContentsId: window.webContents.id,
-        clerkFrontendApiHostname: DesktopClerk.desktopClerkFrontendApiHostname,
-        devServerOrigin: Option.getOrUndefined(
-          Option.map(environment.devServerUrl, (url) => url.origin),
-        ),
-        isDevelopment: environment.isDevelopment,
-      },
-    );
+    const releaseMainWindowHeaders = retainMainWindowHeaders(window);
     loadApplication();
     if (environment.isDevelopment) {
       window.webContents.openDevTools({ mode: "detach" });
@@ -1096,10 +1180,7 @@ export const make = Effect.gen(function* () {
       if (!backendHasStarted) mainClosedDuringStartup = true;
       clearDevelopmentLoadRetry();
       clearBoundsPersist();
-      if (remoteRequestHeaderOwner === window) {
-        remoteRequestHeaderOwner = null;
-        detachRemoteRequestHeaders();
-      }
+      releaseMainWindowHeaders();
       void runPromise(electronWindow.clearMain(Option.some(window)));
     });
 
@@ -1107,7 +1188,7 @@ export const make = Effect.gen(function* () {
   });
 
   const createMain = Effect.gen(function* () {
-    const window = yield* createWindow();
+    const window = yield* createWindow({ persistBounds: true, anchor: Option.none() });
     if (Option.isSome(window)) {
       mainClosedDuringStartup = false;
       yield* logWindowInfo("main window created");
@@ -1146,6 +1227,21 @@ export const make = Effect.gen(function* () {
     if (yield* waitingForBackend) return;
     yield* ensureMain;
   }).pipe(Effect.withSpan("desktop.window.createMainIfBackendReady"));
+
+  const openNewWindow = Effect.gen(function* () {
+    if (yield* Ref.get(desktopState.quitting)) return;
+    const existing = yield* electronWindow.main;
+    if (Option.isNone(existing)) {
+      if (yield* waitingForBackend) return;
+      const created = yield* createMain;
+      if (Option.isSome(created)) yield* revealMain(created.value);
+      return;
+    }
+    const window = yield* createWindow({ persistBounds: false, anchor: existing });
+    if (Option.isSome(window)) {
+      yield* logWindowInfo("additional window created");
+    }
+  }).pipe(mainWindowMutex.withPermits(1), Effect.withSpan("desktop.window.openNewWindow"));
 
   const showConnectingSplash = Effect.gen(function* () {
     if (yield* Ref.get(desktopState.quitting)) return;
@@ -1245,6 +1341,7 @@ export const make = Effect.gen(function* () {
 
   return DesktopWindow.of({
     createMain: createMain.pipe(Effect.flatMap(requireWindow)),
+    openNewWindow,
     ensureMain: ensureMain.pipe(Effect.flatMap(requireWindow)),
     revealOrCreateMain,
     prepareCaptureReveal: Effect.gen(function* () {

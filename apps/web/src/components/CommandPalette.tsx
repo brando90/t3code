@@ -79,6 +79,7 @@ import {
   PaletteIcon,
   RotateCcwIcon,
   SettingsIcon,
+  AppWindowIcon,
   MonitorIcon,
   PinIcon,
   PinOffIcon,
@@ -1460,6 +1461,21 @@ function OpenCommandPaletteDialog(props: {
   };
 
   const actionItems: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [];
+  const openNewWindow = window.desktopBridge?.openNewWindow;
+
+  if (openNewWindow !== undefined) {
+    actionItems.push({
+      kind: "action",
+      value: "action:new-window",
+      searchTerms: ["new window", "window", "another window"],
+      title: gt`New Window`,
+      icon: <AppWindowIcon className={ITEM_ICON_CLASS} />,
+      shortcutCommand: "window.new",
+      run: async () => {
+        await openNewWindow();
+      },
+    });
+  }
 
   if (projects.length > 0) {
     const activeProjectTitle =

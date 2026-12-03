@@ -49,6 +49,7 @@ import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
+import { ADDITIONAL_WINDOW_CASCADE_PX } from "./DesktopWindow.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
 import {
   PASSKEY_BRIDGE_ARGUMENT,
@@ -319,6 +320,7 @@ function layerTest(input: {
       input.focusedWindow === undefined
         ? Ref.get(input.mainWindow)
         : Effect.succeedSome(input.focusedWindow),
+    mainForSender: () => Effect.succeedNone,
     setMain: (window) => Ref.set(input.mainWindow, Option.some(window)),
     clearMain: () => Ref.set(input.mainWindow, Option.none()),
     prepareReveal: () => Effect.succeed(false),
@@ -450,6 +452,7 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
       main: Ref.get(mainWindow),
       currentMainOrFirst,
       focusedMainOrFirst: currentMainOrFirst,
+      mainForSender: () => Effect.succeedNone,
       setMain: (window) => Ref.set(mainWindow, Option.some(window)),
       clearMain: () => Ref.set(mainWindow, Option.none()),
       prepareReveal: () => Effect.succeed(false),
@@ -1014,6 +1017,7 @@ describe("DesktopWindow", () => {
 
         yield* windows.showConnectingSplash;
         yield* windows.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        yield* windows.openNewWindow;
         yield* windows.activate;
         yield* windows.dispatchMenuAction("open-settings");
         for (const creation of [
@@ -1028,6 +1032,50 @@ describe("DesktopWindow", () => {
         assert.isTrue(Option.isNone(yield* Ref.get(mainWindow)));
         assert.equal(fake.send.mock.calls.length, 0);
       }).pipe(Effect.provide(layerTest({ window: fake.window, createCount, mainWindow })));
+    }),
+  );
+
+  it.effect("opens a second window beside the first without replacing its saved bounds", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeBrowserWindow();
+      const createCount = yield* Ref.make(0);
+      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+      const createdWindowOptions: Electron.BrowserWindowConstructorOptions[] = [];
+      const previewWindows: Electron.BrowserWindow[] = [];
+      const mainWindowBoundsUpdates: DesktopAppSettings.DesktopWindowBounds[] = [];
+      yield* Effect.gen(function* () {
+        const windows = yield* DesktopWindow.DesktopWindow;
+        yield* windows.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        assert.equal(yield* Ref.get(createCount), 1);
+
+        yield* windows.openNewWindow;
+        assert.equal(yield* Ref.get(createCount), 2);
+        assert.equal(previewWindows.length, 2);
+        const additional = createdWindowOptions[1];
+        assert.equal(additional?.x, ADDITIONAL_WINDOW_CASCADE_PX);
+        assert.equal(additional?.y, ADDITIONAL_WINDOW_CASCADE_PX);
+        assert.equal(additional?.width, 1100);
+        assert.equal(additional?.height, 780);
+        assert.deepEqual(mainWindowBoundsUpdates, []);
+        assert.equal(fake.maximize.mock.calls.length, 0);
+
+        yield* windows.openNewWindow;
+        assert.equal(yield* Ref.get(createCount), 3);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            window: fake.window,
+            createCount,
+            mainWindow,
+            createdWindowOptions,
+            mainWindowBoundsUpdates,
+            setPreviewMainWindow: (window) =>
+              Effect.sync(() => {
+                previewWindows.push(window);
+              }),
+          }),
+        ),
+      );
     }),
   );
 

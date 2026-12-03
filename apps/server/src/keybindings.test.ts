@@ -568,7 +568,11 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
       yield* writeKeybindingsConfig(keybindingsConfigPath, scriptBindingsAtChatNewCutoff(1));
 
       const target = { key: "mod+shift+o", command: "chat.new", when: "!terminalFocus" } as const;
-      const local = { ...target, key: "mod+shift+n", command: "chat.newLocal" } as const;
+      const local = {
+        key: "mod+shift+n",
+        command: "chat.newLocal",
+        when: "!terminalFocus && !isDesktop",
+      } as const;
       const relevant = (rule: { readonly command: KeybindingCommand }) =>
         rule.command === target.command || rule.command === local.command;
       const before = yield* keybindings.getSnapshot;
