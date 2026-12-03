@@ -7,14 +7,14 @@ import {
 
 const packagedPolicy: MainWindowRequestHeaderPolicy = {
   desktopOrigin: "t3code://app",
-  mainWebContentsId: 42,
+  mainWebContentsIds: new Set([42, 77]),
   clerkFrontendApiHostname: "clerk.t3.codes",
   isDevelopment: false,
 };
 
 const devPolicy: MainWindowRequestHeaderPolicy = {
   desktopOrigin: "t3code-dev://app",
-  mainWebContentsId: 42,
+  mainWebContentsIds: new Set([42, 77]),
   clerkFrontendApiHostname: "clerk.t3.codes",
   devServerOrigin: "http://devbox.internal:5733",
   isDevelopment: true,
@@ -182,5 +182,19 @@ describe("RemoteRequestHeaders", () => {
         },
       }),
     );
+  });
+
+  it("strips origin headers for every open main window", () => {
+    const headers = stripDesktopOriginHeaders(packagedPolicy, {
+      url: "https://remote.example.com/api/test",
+      webContentsId: 77,
+      frame: { parent: null },
+      requestHeaders: {
+        Origin: "t3code://app",
+        "Sec-Fetch-Site": "cross-site",
+        Authorization: "Bearer secret",
+      },
+    });
+    assert.deepEqual(headers, { Authorization: "Bearer secret" });
   });
 });

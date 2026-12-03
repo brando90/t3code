@@ -618,7 +618,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   let forwardedShortcuts: ReadonlyArray<PreviewForwardedShortcut> = [];
   const annotationThemeRef = yield* Ref.make(DEFAULT_ANNOTATION_THEME);
   const annotationSendEnabled = new Map<string, boolean>();
-  const mainWindowRef = yield* Ref.make<Option.Option<BrowserWindow>>(Option.none());
+  const mainWindows = new Set<BrowserWindow>();
   const tabsRef = yield* SynchronizedRef.make<ReadonlyMap<string, PreviewTabState>>(new Map());
   const attachedRef = yield* Ref.make<ReadonlyMap<number, ManagedListeners>>(new Map());
   const listenersRef = yield* Ref.make<ReadonlySet<Listener>>(new Set());
@@ -645,8 +645,23 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   let pendingRecording: PendingRecording | null = null;
   const displayMediaHandlerSessions = new WeakSet<Session>();
   let frameCaptureWindowOpen = true;
-  let currentMainWindow: BrowserWindow | undefined;
   let mainWindowCleanupFiber: Fiber.Fiber<void, never> | undefined;
+  const liveMainWindows = () =>
+    [...mainWindows].filter((window) => {
+      try {
+        return !window.isDestroyed();
+      } catch {
+        mainWindows.delete(window);
+        return false;
+      }
+    });
+  const guestBelongsToWindow = (wc: Electron.WebContents, window: BrowserWindow) => {
+    try {
+      return wc.hostWebContents === window.webContents;
+    } catch {
+      return false;
+    }
+  };
   const tabLifecycleLocks = new Map<
     string,
     { readonly semaphore: Semaphore.Semaphore; users: number }
@@ -744,9 +759,9 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     );
   });
   const setFrameCaptureBackgroundThrottling = Effect.fnUntraced(function* (enabled: boolean) {
-    const mainWindow = yield* Ref.get(mainWindowRef);
-    if (Option.isNone(mainWindow)) return;
-    yield* setWindowBackgroundThrottling(mainWindow.value, enabled);
+    for (const window of liveMainWindows()) {
+      yield* setWindowBackgroundThrottling(window, enabled);
+    }
   });
   const setFrameCaptureWebContentsBackgroundThrottling = Effect.fnUntraced(function* (
     wc: Electron.WebContents,
@@ -1784,20 +1799,51 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         if (sessions.size > 0) {
           yield* setWindowBackgroundThrottling(window, false);
         }
-        yield* Ref.set(mainWindowRef, Option.some(window));
-        currentMainWindow = window;
         frameCaptureWindowOpen = true;
-        window.once("closed", () => {
-          if (currentMainWindow !== window) return;
-          currentMainWindow = undefined;
-          frameCaptureWindowOpen = false;
-          mainWindowCleanupFiber = runFork(
-            Effect.all([closeAllPictureInPicture(), stopAllRecordings()], {
-              concurrency: "unbounded",
-              discard: true,
-            }).pipe(Effect.ignore),
-          );
-        });
+        if (!mainWindows.has(window)) {
+          mainWindows.add(window);
+          window.once("closed", () => {
+            mainWindows.delete(window);
+            const lastWindow = liveMainWindows().length === 0;
+            if (lastWindow) frameCaptureWindowOpen = false;
+            const previousCleanup = mainWindowCleanupFiber;
+            mainWindowCleanupFiber = runFork(
+              Effect.gen(function* () {
+                if (previousCleanup) yield* Fiber.join(previousCleanup).pipe(Effect.ignore);
+                if (lastWindow) {
+                  pendingRecording = null;
+                  yield* Effect.all([closeAllPictureInPicture(), stopAllRecordings()], {
+                    concurrency: "unbounded",
+                    discard: true,
+                  });
+                  return;
+                }
+                const tabs = yield* SynchronizedRef.get(tabsRef);
+                const tabIds: string[] = [];
+                for (const [tabId, tab] of tabs) {
+                  if (tab.webContentsId == null) continue;
+                  const wc = webContents.fromId(tab.webContentsId);
+                  if (wc && guestBelongsToWindow(wc, window)) tabIds.push(tabId);
+                }
+                if (
+                  pendingRecording !== null &&
+                  guestBelongsToWindow(pendingRecording.webContents, window)
+                ) {
+                  pendingRecording = null;
+                }
+                yield* Effect.forEach(
+                  tabIds,
+                  (tabId) =>
+                    Effect.all(
+                      [closePictureInPicture(tabId), stopFrameCapture(tabId, "recording")],
+                      { concurrency: 2, discard: true },
+                    ),
+                  { concurrency: "unbounded", discard: true },
+                );
+              }).pipe(Effect.ignore),
+            );
+          });
+        }
         return [undefined, sessions] as const;
       }),
     ).pipe(Effect.uninterruptible);
@@ -1949,12 +1995,12 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       return yield* new PreviewTabNotFoundError({ tabId });
     }
     const wc = webContents.fromId(webContentsId);
-    const mainWindow = yield* Ref.get(mainWindowRef);
+    const hosts = liveMainWindows();
     if (
       !wc ||
       wc.isDestroyed() ||
       wc.getType() !== "webview" ||
-      (Option.isSome(mainWindow) && wc.hostWebContents !== mainWindow.value.webContents)
+      (hosts.length > 0 && !hosts.some((window) => guestBelongsToWindow(wc, window)))
     ) {
       return yield* new PreviewWebContentsNotFoundError({ tabId, webContentsId });
     }
@@ -2518,10 +2564,15 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           if (decoded.value.sessionId !== voice.sessionId) return;
           runFork(
             Effect.gen(function* () {
-              const window = yield* Ref.get(mainWindowRef);
-              if (Option.isNone(window) || window.value.isDestroyed()) return;
+              const host = wc.hostWebContents;
+              const window =
+                (host === null
+                  ? undefined
+                  : liveMainWindows().find((candidate) => guestBelongsToWindow(wc, candidate))) ??
+                liveMainWindows().at(-1);
+              if (window === undefined) return;
               yield* attempt({ operation: "annotationVoice.forward", tabId }, () =>
-                window.value.webContents.send(
+                window.webContents.send(
                   PREVIEW_ANNOTATION_VOICE_EVENT_CHANNEL,
                   tabId,
                   decoded.value,

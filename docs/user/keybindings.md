@@ -84,7 +84,8 @@ The last matching rule in `keybindings.json` wins, even across different command
 - `thread.regenerateTitle`: Regenerates the focused thread's title (unbound by default).
 - `thread.undo` (`mod+z`): Undoes recent sidebar actions (unpin, settle, snooze, archive, discard draft) within 5 seconds, including consecutive actions of the same kind.
 - `navigation.back` (`mod+[`) / `navigation.forward` (`mod+]`): Moves through visited pages.
-- `chat.new` / `chat.newLocal` / `chat.newWithoutProject` (`mod+alt+n`): Start new threads using your [new-thread defaults](./thread-sidebar.md#start-a-thread) or [without a project](./thread-sidebar.md#start-without-a-project).
+- `chat.new` / `chat.newLocal` / `chat.newWithoutProject` (`mod+alt+n`): Start new threads using your [new-thread defaults](./thread-sidebar.md#start-a-thread) or [without a project](./thread-sidebar.md#start-without-a-project). On desktop, `mod+shift+n` opens a new window instead of a local thread.
+- `window.new` (`mod+shift+n`, desktop only): Opens another window. The File menu uses the same shortcut, including when no window is open. Rebinding `window.new` adds a shortcut; the menu shortcut still opens a window.
 
 ## Reserved and platform shortcuts
 

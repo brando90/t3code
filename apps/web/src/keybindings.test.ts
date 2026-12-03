@@ -426,6 +426,41 @@ describe("model picker navigation helpers", () => {
   });
 });
 
+describe("desktop new window shortcut", () => {
+  const chord = (platform: string) =>
+    event({
+      key: "n",
+      shiftKey: true,
+      metaKey: platform === "MacIntel",
+      ctrlKey: platform !== "MacIntel",
+    });
+
+  it("opens a window on desktop and a local thread on the web", () => {
+    for (const platform of ["MacIntel", "Win32", "Linux"]) {
+      assert.strictEqual(
+        resolveShortcutCommand(chord(platform), DEFAULT_RESOLVED_KEYBINDINGS, {
+          platform,
+          context: { isDesktop: true, terminalFocus: false },
+        }),
+        "window.new",
+      );
+      assert.strictEqual(
+        resolveShortcutCommand(chord(platform), DEFAULT_RESOLVED_KEYBINDINGS, {
+          platform,
+          context: { isDesktop: false, terminalFocus: false },
+        }),
+        "chat.newLocal",
+      );
+      assert.isNull(
+        resolveShortcutCommand(chord(platform), DEFAULT_RESOLVED_KEYBINDINGS, {
+          platform,
+          context: { isDesktop: true, terminalFocus: true },
+        }),
+      );
+    }
+  });
+});
+
 describe("chat/editor shortcuts", () => {
   it("toggles the thread panel by default without taking terminal keystrokes", () => {
     for (const platform of ["MacIntel", "Win32", "Linux"]) {
